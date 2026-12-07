@@ -6,13 +6,13 @@
 
 - [课程项目设计报告](./课程项目设计报告.pdf)
 - [LLVM BOLT 代码补丁](./ext-tsp-lbr-fallback.patch)
-- [Docker 镜像归档](./bolt-lab-image.tar.gz)
+- [Docker 镜像归档](https://github.com/wicode1025/bolt-course-project/releases/download/v1.0/bolt-lab-image.tar.gz)
 - [硬件计数汇总](./performance.tsv)与 [LBR 筛查记录](./lbr-screen.tsv)
 - [端到端原始计时](./wall-raw.tsv)与 [计时汇总](./wall-summary.tsv)
 
 ## 容器复现
 
-下载镜像归档后，在支持 Linux amd64 容器的 Docker 环境中运行以下命令。
+从 GitHub Release 下载镜像归档并放到报告同一目录。在支持 Linux amd64 容器的 Docker 环境中运行以下命令。
 
 ```bash
 docker load -i bolt-lab-image.tar.gz

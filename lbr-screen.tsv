@@ -1,0 +1,8 @@
+case	fdata_lines	profiled_log	guard_hits	text_equal	output_equal
+grep-fixed	222	BOLT-INFO: 14 out of 382 functions in the binary (3.7%) have non-empty execution profile	1	no	yes
+zstd-decode	822	BOLT-INFO: 45 out of 989 functions in the binary (4.6%) have non-empty execution profile	1	no	yes
+lz4-fast	85	BOLT-INFO: 6 out of 271 functions in the binary (2.2%) have non-empty execution profile	1	no	yes
+grep-count	147	BOLT-INFO: 9 out of 382 functions in the binary (2.4%) have non-empty execution profile	1	no	yes
+zstd-fast	396	BOLT-INFO: 32 out of 989 functions in the binary (3.2%) have non-empty execution profile	2	no	yes
+grep-fixed-oneshot	80	BOLT-INFO: 9 out of 382 functions in the binary (2.4%) have non-empty execution profile	1	no	yes
+grep-count-oneshot	88	BOLT-INFO: 6 out of 382 functions in the binary (1.6%) have non-empty execution profile	0	yes	yes

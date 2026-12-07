@@ -1,0 +1,5 @@
+case	class	guard_hits	pairs	off_median_ms	on_median_ms	delta_pct	ci_low_pct	ci_high_pct	coverage_pct	min_pct	max_pct	on_faster
+zstd	triggered	3	20	557.679	533.059	-4.423	-4.539	-4.361	95.86	-4.786	-2.722	20
+lz4	triggered	1	20	958.760	907.570	-5.316	-5.382	-5.274	95.86	-7.223	-4.928	20
+grep-regex	triggered	1	20	532.152	525.252	-1.337	-1.530	-1.221	95.86	-2.615	+0.199	18
+grep-count	no-trigger	0	20	199.132	198.836	-0.087	-0.261	+0.042	95.86	-7.216	+0.578	12

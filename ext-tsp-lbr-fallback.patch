@@ -1,0 +1,270 @@
+--- a/bolt/include/bolt/Passes/BinaryPasses.h
++++ b/bolt/include/bolt/Passes/BinaryPasses.h
+@@ -169,9 +169,10 @@
+ 
+ private:
+   /// Run the specified layout algorithm on the given function. Returns `true`
+-  /// if the order of blocks was changed.
++  /// if the order of blocks was changed. Sets Preserved if the candidate
++  /// was rejected by the original-layout guard.
+   bool modifyFunctionLayout(BinaryFunction &Function, LayoutType Type,
+-                            bool MinBranchClusters) const;
++                            bool MinBranchClusters, bool &Preserved) const;
+ 
+ public:
+   explicit ReorderBasicBlocks(const cl::opt<bool> &PrintPass)
+--- /dev/null
++++ b/bolt/include/bolt/Passes/BranchLayoutFallback.h
+@@ -0,0 +1,48 @@
++//===- BranchLayoutFallback.h - Profile evidence for layout fallback -------===//
++//
++// Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.
++// See https://llvm.org/LICENSE.txt for license information.
++// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
++//
++//===----------------------------------------------------------------------===//
++
++#ifndef BOLT_PASSES_BRANCHLAYOUTFALLBACK_H
++#define BOLT_PASSES_BRANCHLAYOUTFALLBACK_H
++
++#include <cstdint>
++#include <limits>
++
++namespace llvm::bolt {
++
++/// Collect directly observed taken edges from the original conditional branches
++/// of a function. Discard an incomplete decision if the total overflows.
++class BranchLayoutFallback {
++  uint64_t Observed = 0;
++  uint64_t AtRisk = 0;
++  bool Overflowed = false;
++
++public:
++  void observe(uint64_t Count, uint64_t Mispredictions, bool Reversed) {
++    if (!Count || Mispredictions > Count || Overflowed)
++      return;
++    if (Count > std::numeric_limits<uint64_t>::max() - Observed) {
++      Overflowed = true;
++      return;
++    }
++
++    Observed += Count;
++    if (Reversed && Count >= 100 && Mispredictions <= Count / 10)
++      AtRisk += Count;
++  }
++
++  bool shouldPreserve() const {
++    // Compute ceil(15% of Observed) without multiplying a large counter.
++    const uint64_t Threshold = (Observed / 20) * 3 +
++                               ((Observed % 20) * 3 + 19) / 20;
++    return !Overflowed && Observed >= 1000 && AtRisk >= Threshold;
++  }
++};
++
++} // namespace llvm::bolt
++
++#endif
+--- a/bolt/lib/Passes/BinaryPasses.cpp
++++ b/bolt/lib/Passes/BinaryPasses.cpp
+@@ -13,6 +13,7 @@
+ #include "bolt/Passes/BinaryPasses.h"
+ #include "bolt/Core/FunctionLayout.h"
+ #include "bolt/Core/ParallelUtilities.h"
++#include "bolt/Passes/BranchLayoutFallback.h"
+ #include "bolt/Passes/BranchLivenessUtils.h"
+ #include "bolt/Passes/RegAnalysis.h"
+ #include "bolt/Passes/ReorderAlgorithm.h"
+@@ -218,6 +219,12 @@
+                    "cluster-shuffle", "perform random layout of clusters")),
+     cl::cat(BoltOptCategory));
+ 
++static cl::opt<bool> ExtTSPLBRFallback(
++    "ext-tsp-lbr-fallback",
++    cl::desc("Keep the original layout for risky ExtTSP candidates (input "
++             "profile must be collected with LBR)"),
++    cl::Hidden, cl::cat(BoltOptCategory));
++
+ static cl::opt<unsigned> ReportBadLayout(
+     "report-bad-layout",
+     cl::desc("print top <uint> functions with suboptimal code layout on input"),
+@@ -461,6 +468,7 @@
+     return Error::success();
+ 
+   std::atomic_uint64_t ModifiedFuncCount(0);
++  std::atomic_uint64_t PreservedFuncCount(0);
+   std::mutex FunctionEditDistanceMutex;
+   DenseMap<const BinaryFunction *, uint64_t> FunctionEditDistance;
+ 
+@@ -469,8 +477,11 @@
+     if (opts::PrintFuncStat > 0)
+       llvm::copy(BF.getLayout().blocks(), std::back_inserter(OldBlockOrder));
+ 
+-    const bool LayoutChanged =
+-        modifyFunctionLayout(BF, opts::ReorderBlocks, opts::MinBranchClusters);
++    bool Preserved = false;
++    const bool LayoutChanged = modifyFunctionLayout(
++        BF, opts::ReorderBlocks, opts::MinBranchClusters, Preserved);
++    if (Preserved)
++      PreservedFuncCount.fetch_add(1, std::memory_order_relaxed);
+     if (LayoutChanged) {
+       ModifiedFuncCount.fetch_add(1, std::memory_order_relaxed);
+       if (opts::PrintFuncStat > 0) {
+@@ -488,6 +499,10 @@
+   ParallelUtilities::runOnEachFunction(
+       BC, ParallelUtilities::SchedulingPolicy::SP_BB_LINEAR, WorkFun, SkipFunc,
+       "ReorderBasicBlocks");
++  if (opts::ExtTSPLBRFallback && opts::ReorderBlocks == LT_OPTIMIZE_EXT_TSP)
++    BC.outs() << "BOLT-INFO: ExtTSP LBR fallback preserved "
++              << PreservedFuncCount.load(std::memory_order_relaxed)
++              << " function(s)\n";
+   const size_t NumAllProfiledFunctions =
+       BC.NumProfiledFuncs + BC.NumStaleProfileFuncs;
+ 
+@@ -536,9 +551,57 @@
+   return Error::success();
+ }
+ 
++static bool shouldPreserveExtTSPLayout(
++    BinaryFunction &BF, ArrayRef<BinaryBasicBlock *> Candidate) {
++  const BinaryContext &BC = BF.getBinaryContext();
++  if (!BC.isX86() || !BC.isELF() || BF.isMultiEntry() || BF.isSplit() ||
++      !(BF.getProfileFlags() & BinaryFunction::PF_BRANCH))
++    return false;
++
++  DenseMap<const BinaryBasicBlock *, const BinaryBasicBlock *> Next;
++  for (size_t I = 1; I < Candidate.size(); ++I)
++    Next[Candidate[I - 1]] = Candidate[I];
++
++  BranchLayoutFallback Evidence;
++  const FunctionLayout &Original = BF.getLayout();
++  for (auto It = Original.block_begin(), End = Original.block_end(); It != End;
++       ++It) {
++    BinaryBasicBlock *BB = *It;
++    if (BB->succ_size() != 2)
++      continue;
++
++    const BinaryBasicBlock *Taken = BB->getConditionalSuccessor(true);
++    if (Taken == BB->getConditionalSuccessor(false))
++      continue;
++
++    const MCSymbol *TBB = nullptr;
++    const MCSymbol *FBB = nullptr;
++    MCInst *CondBranch = nullptr;
++    MCInst *UncondBranch = nullptr;
++    if (!BB->analyzeBranch(TBB, FBB, CondBranch, UncondBranch) || !CondBranch ||
++        TBB != Taken->getLabel())
++      continue;
++
++    const BinaryBasicBlock::BinaryBranchInfo &Edge = BB->getBranchInfo(*Taken);
++    if (Edge.Count == BinaryBasicBlock::COUNT_NO_PROFILE ||
++        Edge.MispredictedCount == BinaryBasicBlock::COUNT_INFERRED ||
++        Edge.MispredictedCount == BinaryBasicBlock::COUNT_NO_PROFILE)
++      continue;
++
++    // Mirror the adjacent-taken-successor case in BinaryFunction::fixBranches.
++    // The pass deals with single fragments and preserves branch flags.
++    const bool Reversed = Next.lookup(BB) == Taken &&
++                          Original.getBasicBlockAfter(It, false) != Taken &&
++                          BC.MIB->isReversibleBranch(*CondBranch, true);
++    Evidence.observe(Edge.Count, Edge.MispredictedCount, Reversed);
++  }
++  return Evidence.shouldPreserve();
++}
++
+ bool ReorderBasicBlocks::modifyFunctionLayout(BinaryFunction &BF,
+                                               LayoutType Type,
+-                                              bool MinBranchClusters) const {
++                                              bool MinBranchClusters,
++                                              bool &Preserved) const {
+   if (BF.size() == 0 || Type == LT_NONE)
+     return false;
+ 
+@@ -591,7 +654,11 @@
+   }
+ 
+   Algo->reorderBasicBlocks(BF, NewLayout);
+-
++  if (opts::ExtTSPLBRFallback && Type == LT_OPTIMIZE_EXT_TSP &&
++      shouldPreserveExtTSPLayout(BF, NewLayout)) {
++    Preserved = true;
++    return false;
++  }
+   return BF.getLayout().update(NewLayout);
+ }
+ 
+--- a/bolt/unittests/Passes/CMakeLists.txt
++++ b/bolt/unittests/Passes/CMakeLists.txt
+@@ -6,6 +6,7 @@
+   )
+ 
+ add_bolt_unittest(PassTests
++  BranchLayoutFallbackTest.cpp
+   LivenessAnalysis.cpp
+   PointerAuthCFIFixup.cpp
+ 
+--- /dev/null
++++ b/bolt/unittests/Passes/BranchLayoutFallbackTest.cpp
+@@ -0,0 +1,63 @@
++//===- BranchLayoutFallbackTest.cpp - Branch layout guard tests ------------===//
++//
++// Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.
++// See https://llvm.org/LICENSE.txt for license information.
++// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
++//
++//===----------------------------------------------------------------------===//
++
++#include "bolt/Passes/BranchLayoutFallback.h"
++#include "gtest/gtest.h"
++#include <limits>
++
++using namespace llvm::bolt;
++
++namespace {
++
++TEST(BranchLayoutFallbackTest, RequiresFunctionEvidence) {
++  BranchLayoutFallback Evidence;
++  Evidence.observe(150, 0, true);
++  Evidence.observe(849, 0, false);
++  EXPECT_FALSE(Evidence.shouldPreserve());
++  Evidence.observe(1, 0, false);
++  EXPECT_TRUE(Evidence.shouldPreserve());
++}
++
++TEST(BranchLayoutFallbackTest, CombinesSeveralInversions) {
++  BranchLayoutFallback Evidence;
++  Evidence.observe(100, 10, true);
++  Evidence.observe(1000, 0, false);
++  EXPECT_FALSE(Evidence.shouldPreserve());
++  Evidence.observe(100, 10, true);
++  EXPECT_TRUE(Evidence.shouldPreserve());
++}
++
++TEST(BranchLayoutFallbackTest, InclusiveThresholds) {
++  BranchLayoutFallback Evidence;
++  Evidence.observe(150, 15, true);
++  Evidence.observe(850, 0, false);
++  EXPECT_TRUE(Evidence.shouldPreserve());
++  Evidence.observe(1, 0, false);
++  EXPECT_FALSE(Evidence.shouldPreserve());
++}
++
++TEST(BranchLayoutFallbackTest, IgnoresInsufficientAndUnreliableEdges) {
++  const uint64_t Unknown = std::numeric_limits<uint64_t>::max();
++  BranchLayoutFallback Evidence;
++  Evidence.observe(1000, 0, false);
++  Evidence.observe(99, 0, true);
++  Evidence.observe(150, 16, true);
++  Evidence.observe(150, Unknown, true);
++  Evidence.observe(0, 0, true);
++  EXPECT_FALSE(Evidence.shouldPreserve());
++}
++
++TEST(BranchLayoutFallbackTest, IgnoresOverflowedProfiles) {
++  BranchLayoutFallback Evidence;
++  const uint64_t AlmostMax = std::numeric_limits<uint64_t>::max() - 2;
++  Evidence.observe(AlmostMax, 0, true);
++  Evidence.observe(1000, 0, false);
++  EXPECT_FALSE(Evidence.shouldPreserve());
++}
++
++} // namespace
